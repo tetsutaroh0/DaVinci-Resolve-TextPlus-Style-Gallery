@@ -1,5 +1,7 @@
 # Text+ Style Gallery for DaVinci Resolve
 
+**English** | [日本語](README.ja.md)
+
 <img src="textplus-style-gallery.png" alt="Text+ Style Gallery for DaVinci Resolve" width="380">
 
 Text+ styles can be captured, previewed as thumbnails, and applied with a single click.
