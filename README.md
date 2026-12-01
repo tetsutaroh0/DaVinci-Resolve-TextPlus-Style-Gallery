@@ -8,7 +8,7 @@ A lightweight **native Lua style gallery for Text+** in DaVinci Resolve / Fusion
 
 Save frequently used Text+ looks, preview them as thumbnails, and apply them to other Text+ clips without replacing the actual text content.
 
-**Version:** 1.3.2  
+**Version:** 1.3.3  
 **Release date:** 2026-12-01
 
 ## Features
@@ -18,6 +18,7 @@ Save frequently used Text+ looks, preview them as thumbnails, and apply them to 
 - Apply a saved style by clicking its thumbnail
 - Preserves `StyledText`, so the destination clip's actual text is not replaced
 - Apply to the playhead clip, the clips selected on the timeline, or filter targets by video track / clip color
+- Optional **Apply alignment (Anchor / Justify)**: off by default, so the destination clip keeps its own anchor and justification
 - Multiple Text+ **Shading Elements** supported, including fills, outlines, shadows and borders
 - **Gradient Fill** support, including multiple color stops
 - Gradient Mapping settings including **Angle, Size, Aspect, and Mapping Level**
@@ -92,6 +93,10 @@ The **Apply To** and **Track** controls at the top of the gallery choose which c
 
 Use these carefully when applying a style to more than one clip.
 
+## Alignment (Anchor / Justify)
+
+By default, applying a style does **not** change the destination clip's H / V Anchor or Justify settings, so the text stays where it is. Turn on **Apply alignment (Anchor / Justify)** below the Apply To row to apply the alignment saved in the style as well. The setting is remembered between sessions.
+
 ## Style data
 
 The gallery stores its working library in a per-user writable data directory. The default Lua library filename is:
@@ -155,7 +160,7 @@ Thumbnail rendering is an approximation of Resolve's Text+ renderer. Gradient an
 - The gallery focuses on reusable **static Text+ appearance styles**.
 - Animation, keyframes, Follower, expressions, and Character Level Styling are outside the scope of the gallery.
 - The destination clip's `StyledText` is preserved when applying a style.
-- Protected layout and position values are preserved when applying a style.
+- Protected layout and position values are preserved when applying a style. Anchor / Justify are only applied when **Apply alignment** is on.
 - Image Shading depends on the referenced external image file remaining available at its stored path.
 - SVG thumbnail display depends on the Qt image support bundled with DaVinci Resolve.
 - Keep a backup/export of important style libraries.
@@ -166,8 +171,8 @@ Released under the **MIT License**. See `LICENSE`.
 
 ## Release
 
-The latest release is **v1.3.2**.
+The latest release is **v1.3.3**.
 
-v1.3.2 adds a **Selected Clips** apply target, much more faithful thumbnails (real gradients, corrected outlines, premultiplied colours, softness) and a narrow side-panel layout.
+v1.3.3 adds the **Apply alignment (Anchor / Justify)** option (off by default), so applying a style no longer moves the destination text. v1.3.2 added the **Selected Clips** apply target, much more faithful thumbnails and a narrow side-panel layout.
 
-See `CHANGELOG.md` and `RELEASE_NOTES_v1.3.2.md` for details.
+See `CHANGELOG.md` and `RELEASE_NOTES_v1.3.3.md` for details.

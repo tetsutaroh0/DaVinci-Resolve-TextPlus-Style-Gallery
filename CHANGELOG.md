@@ -2,6 +2,15 @@
 
 All notable changes to Text+ Style Gallery are documented here.
 
+## [1.3.3] - 2026-12-01
+
+### Added
+- **Apply alignment (Anchor / Justify)** option below *Apply To*. It is **off by default**: applying a style keeps the destination clip's H / V Anchor and Justify settings, so the text no longer moves. Turn it on to apply the alignment stored in the style, as before. The choice is remembered in `textplus_style_gallery_settings.txt` in the user data folder. ([#1](https://github.com/tetsutaroh0/DaVinci-Resolve-TextPlus-Style-Gallery/issues/1))
+
+### Notes
+- Shading **Level** (Text / Line / Word / Character), **Round** and **Extend H/V** of Border Fill / Border Outline elements are captured and applied since v1.1.0 (verified again in this release). Styles captured with v1.0.x do not contain these values and need to be re-captured.
+- Existing style libraries load unchanged; alignment values are still captured.
+
 ## [1.3.2] - 2026-12-01
 
 This release rolls up the unreleased 1.2.x and 1.3.x development versions.

@@ -1,5 +1,5 @@
 -- Text+ Style Gallery for DaVinci Resolve / Fusion
--- Version 1.3.2
+-- Version 1.3.3
 -- Release date: 2026-12-01
 --
 -- A native Lua Text+ style manager with 100 style slots, SVG previews,
@@ -8,7 +8,7 @@
 -- Copyright (c) 2026 Text+ Style Gallery contributors
 -- Licensed under the MIT License.
 
-local VERSION = "1.3.2"
+local VERSION = "1.3.3"
 local RELEASE_DATE = "2026-12-01"
 
 local PAGE_SIZE = 10
@@ -114,6 +114,38 @@ local function log_line(msg)
     f:write(os.date("[%Y-%m-%d %H:%M:%S] "), tostring(msg), "\n")
     f:close()
 end
+
+-- v1.3.3: small key=value settings file for UI options that should persist
+-- between sessions (currently only "apply_alignment").
+local SETTINGS_FILE = path_join(USER_DATA_DIR, "textplus_style_gallery_settings.txt")
+
+local function load_settings()
+    local s = {}
+    local f = io.open(SETTINGS_FILE, "rb")
+    if not f then return s end
+    for line in f:lines() do
+        local k, v = tostring(line):match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
+        if k then s[k] = v end
+    end
+    f:close()
+    return s
+end
+
+local function save_settings(s)
+    local f = io.open(SETTINGS_FILE, "wb")
+    if not f then return false end
+    local keys = {}
+    for k in pairs(s) do keys[#keys+1] = k end
+    table.sort(keys)
+    for _, k in ipairs(keys) do f:write(k, "=", tostring(s[k]), "\n") end
+    f:close()
+    return true
+end
+
+local SETTINGS = load_settings()
+-- v1.3.3: Anchor / Justify are NOT applied unless the user opts in
+-- (GitHub issue #1: applying a style should not move the destination text).
+local APPLY_ALIGNMENT = (SETTINGS.apply_alignment == "1")
 
 -- v1.1.0-test2 diagnostic log. This is intentionally separate from the normal
 -- runtime log so users can share one compact file containing only Text+ input
@@ -733,6 +765,18 @@ local SHADING_LEGACY_ALIAS_IDS = {
 -- defined before the implementation below and must reference this local, not
 -- an accidental global named is_style_input_id.
 local is_style_input_id
+
+-- v1.3.3: Anchor (H/V Anchor and their anchor-mode buttons) and Justify
+-- controls.  They are captured as before but only applied when the
+-- "Apply alignment (Anchor / Justify)" option is on.
+local ALIGNMENT_IDS = {
+    HorizontalLeftCenterRight=true, VerticalTopCenterBottom=true,
+    HorizontalJustificationLeft=true, HorizontalJustificationCenter=true, HorizontalJustificationRight=true,
+    VerticalJustificationTop=true, VerticalJustificationCenter=true, VerticalJustificationBottom=true,
+    HorizontalJustification=true, HorizontalJustificationNew=true, HorizontallyJustified=true,
+    VerticalJustification=true, VerticalJustificationNew=true, VerticallyJustified=true,
+    CenterOnBaseOfFirstLine=true,
+}
 
 local function is_safe_generic_apply_id(iid)
     -- Capture may remain broad for diagnostics / future compatibility, but Apply
@@ -1374,7 +1418,8 @@ local function apply_params_to_item(item, params)
                             if not safe_ok then
                                 log_line("apply: safety predicate ERROR for " .. tostring(iid) .. ": " .. tostring(safe_result))
                                 generic_skipped = generic_skipped + 1
-                            elseif safe_result and not (params.ShadingElements and SHADING_LEGACY_ALIAS_IDS[iid]) then
+                            elseif safe_result and not (params.ShadingElements and SHADING_LEGACY_ALIAS_IDS[iid])
+                                   and (APPLY_ALIGNMENT or not ALIGNMENT_IDS[iid]) then
                                 if set_input_safe(tool, iid, value) then
                                     changed = true
                                     generic_applied = generic_applied + 1
@@ -2267,7 +2312,7 @@ local function run_gallery()
     local ui = fu.UIManager
     local disp = bmd.UIDispatcher(ui)
     -- v1.3.1: narrow side-panel layout (was 640 px wide).
-    local geometry = {100,100,430,870}
+    local geometry = {100,100,430,894}
     local current_page = 0
 
     -- Build the window only once so Prev/Next can update the existing rows
@@ -2278,6 +2323,8 @@ local function run_gallery()
         ui:Label{Text="Apply To:",Weight=0}, ui:ComboBox{ID="clipColor",Weight=1,MinimumSize={120,0}},
         ui:Label{Text="Track:",Weight=0}, ui:ComboBox{ID="trackSelect",Weight=0,MinimumSize={64,0},MaximumSize={72,16777215}}
     }
+    -- v1.3.3: opt-in for Anchor / Justify (off = destination alignment is kept).
+    rows[#rows+1] = ui:CheckBox{ID="applyAlignment",Text="Apply alignment (Anchor / Justify)",Checked=APPLY_ALIGNMENT,Weight=0}
     rows[#rows+1] = ui:Label{Text="Thumbnail: apply to the Apply To clips (text is kept)\nCapture: read the Text+ at the playhead",Weight=0}
     -- v1.3.2: the style file name gets a full-width row so it is readable.
     rows[#rows+1] = ui:HGroup{Weight=0,Spacing=6,
@@ -2377,6 +2424,13 @@ local function run_gallery()
 
     win.On.TPSGallerySide.Close=function() disp:ExitLoop() end
     win.On.closeBtn.Clicked=function() disp:ExitLoop() end
+    win.On.applyAlignment.Clicked=function()
+        APPLY_ALIGNMENT = items.applyAlignment.Checked and true or false
+        SETTINGS.apply_alignment = APPLY_ALIGNMENT and "1" or "0"
+        save_settings(SETTINGS)
+        status.Text = APPLY_ALIGNMENT and "Alignment (Anchor / Justify) will be applied"
+                                      or "Alignment (Anchor / Justify) of the target is kept"
+    end
     win.On.prevPageBtn.Clicked=function() update_page(current_page-1, false) end
     win.On.nextPageBtn.Clicked=function() update_page(current_page+1, false) end
     win.On.browseBtn.Clicked=function()
