@@ -2,6 +2,36 @@
 
 All notable changes to Text+ Style Gallery are documented here.
 
+## [1.3.2] - 2026-12-01
+
+This release rolls up the unreleased 1.2.x and 1.3.x development versions.
+
+### Added
+- **Selected Clips** target in *Apply To*: apply a style to the clips currently selected on the timeline (uses `Timeline:GetSelectedClips()`). Only video-track items are considered and the Video Track filter still applies.
+- Real gradient thumbnails: captured gradient stops are drawn as SVG gradients mapped to the Text / Line / Word / Character / Frame box, honouring Mapping Angle, Size and Aspect.
+- Per-font glyph layout tables (measured in Resolve's viewer) so Character-level gradients restart on each glyph like Text+ does.
+- Softness X/Y approximation for soft outlines and glows in thumbnails.
+- Element Offset is reflected in thumbnails for every element, not only shadows.
+- Font Style is mapped to SVG font weight so bold faces show in previews.
+- Thumbnail cache stamp: thumbnails made by an older renderer are re-rendered automatically.
+
+### Changed
+- The *Current Clip (playhead)* target is renamed **Playhead Clip**; **Selected Clips** is now the default target.
+- Narrow side-panel layout (previously 640 px wide); Capture / Delete are stacked beside each thumbnail.
+- The style file name has its own full-width row so it is readable.
+- Close button is pinned to the bottom of the window; the window size is applied reliably after it is shown.
+
+### Fixed
+- Outline thumbnails: each outline's Thickness is now measured from the glyph edge independently and elements are stacked by Priority Back (the old cumulative ring model was wrong). OutsideOnly rings never cover the glyph interior.
+- Fusion colours are treated as premultiplied for solid colours and gradient stops, so e.g. `R=1 G=0 B=0 A=0` previews as bright (additive) red, as in Resolve.
+- Shading element names are user-editable labels and are no longer used to classify elements.
+- Qt5 SVG workarounds: gradients and stroke widths on `<text>` are no longer squeezed or thinned in Resolve's UIManager.
+- Border Fill / Border Outline boxes are built around the actual preview glyph bounds, including Extend Horizontal / Vertical and Round.
+
+### Notes
+- The Apply path (native `SaveSettings()` / `LoadSettings()`) is unchanged; all changes to rendering affect thumbnails only.
+- Thumbnails remain an approximation of Resolve's Text+ renderer.
+
 ## [1.1.0] - 2026-09-13
 
 ### Added

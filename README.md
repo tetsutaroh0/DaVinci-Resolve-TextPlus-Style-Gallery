@@ -8,8 +8,8 @@ A lightweight **native Lua style gallery for Text+** in DaVinci Resolve / Fusion
 
 Save frequently used Text+ looks, preview them as thumbnails, and apply them to other Text+ clips without replacing the actual text content.
 
-**Version:** 1.1.0  
-**Release date:** 2026-09-13
+**Version:** 1.3.2  
+**Release date:** 2026-12-01
 
 ## Features
 
@@ -17,14 +17,15 @@ Save frequently used Text+ looks, preview them as thumbnails, and apply them to 
 - Capture a style from the Text+ clip at the playhead
 - Apply a saved style by clicking its thumbnail
 - Preserves `StyledText`, so the destination clip's actual text is not replaced
-- Apply to the current clip or filter targets by video track / clip color
+- Apply to the playhead clip, the clips selected on the timeline, or filter targets by video track / clip color
 - Multiple Text+ **Shading Elements** supported, including fills, outlines, shadows and borders
 - **Gradient Fill** support, including multiple color stops
 - Gradient Mapping settings including **Angle, Size, Aspect, and Mapping Level**
 - **Image Shading** support using external image files
 - Image Shading settings including **Mapping Angle, Size, Aspect, Mapping Level, Image Sampling, and Image Edge**
 - Character-level and whole-text Border Fill / Border Outline support
-- SVG thumbnail previews generated directly in Lua
+- SVG thumbnail previews generated directly in Lua, including real gradient previews
+- Narrow side-panel window layout
 - No Python or Pillow dependency
 - Import / Export of the style library as JSON
 - Per-user writable data folder
@@ -83,7 +84,13 @@ The script preserves the destination Text+ clip's `StyledText` while applying th
 
 ## Target filters
 
-The controls at the top of the gallery can limit operations by **Clip Color** and **Video Track**. Use these carefully when applying a style to more than the current clip.
+The **Apply To** and **Track** controls at the top of the gallery choose which clips a style is applied to:
+
+- **Selected Clips** — the clips currently selected on the timeline (Edit / Cut page). Only video-track items are used, and the Track filter still applies.
+- **Playhead Clip** — the Text+ clip under the playhead.
+- **Any** / a clip color — every Text+ clip (of that color) on the chosen video track.
+
+Use these carefully when applying a style to more than one clip.
 
 ## Style data
 
@@ -108,7 +115,7 @@ Text+ Gradient Shading can be captured and reapplied, including:
 
 Gradient data is preserved using Fusion's native settings representation.
 
-Gradient thumbnails are intended for style identification rather than pixel-accurate reproduction. They use a representative color together with a small gradient indicator bar.
+Gradient thumbnails draw the captured gradient stops mapped to the Text / Character box using the captured Mapping Angle, Size and Aspect. They are still an approximation of Resolve's renderer.
 
 ## Image Shading
 
@@ -159,8 +166,8 @@ Released under the **MIT License**. See `LICENSE`.
 
 ## Release
 
-The latest release is **v1.1.0**.
+The latest release is **v1.3.2**.
 
-v1.1.0 adds Gradient and Image Shading support, improves Border thumbnail representation, and improves reliable switching between Gradient and Solid Shading styles.
+v1.3.2 adds a **Selected Clips** apply target, much more faithful thumbnails (real gradients, corrected outlines, premultiplied colours, softness) and a narrow side-panel layout.
 
-See `CHANGELOG.md` and `RELEASE_NOTES_v1.1.0.md` for details.
+See `CHANGELOG.md` and `RELEASE_NOTES_v1.3.2.md` for details.

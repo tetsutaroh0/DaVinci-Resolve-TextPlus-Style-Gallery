@@ -1,6 +1,6 @@
 -- Text+ Style Gallery for DaVinci Resolve / Fusion
--- Version 1.1.0
--- Release date: 2026-09-13
+-- Version 1.3.2
+-- Release date: 2026-12-01
 --
 -- A native Lua Text+ style manager with 100 style slots, SVG previews,
 -- multiple Shading Element support, and import/export.
@@ -8,8 +8,8 @@
 -- Copyright (c) 2026 Text+ Style Gallery contributors
 -- Licensed under the MIT License.
 
-local VERSION = "1.1.0"
-local RELEASE_DATE = "2026-09-13"
+local VERSION = "1.3.2"
+local RELEASE_DATE = "2026-12-01"
 
 local PAGE_SIZE = 10
 local PAGE_COUNT = 10
@@ -17,13 +17,18 @@ local SLOT_COUNT = PAGE_SIZE * PAGE_COUNT
 local FIXED_STYLES_NAME = "textplus_styles_10x10_lua.json"
 local PYTHON_STYLES_NAME = "textplus_styles_10x10.json"
 local LEGACY_STYLES_NAME = "textplus_styles_8x8.json"
-local CURRENT_CLIP_OPTION = "Current Clip (playhead)"
+local CURRENT_CLIP_OPTION = "Playhead Clip"
+-- v1.3.0: apply to the clips selected on the timeline (Timeline:GetSelectedClips)
+local SELECTED_CLIPS_OPTION = "Selected Clips"
 local PREVIEW_TEXT = "Aaあア123"
 local THUMB_W, THUMB_H = 190, 54
+-- Bump when the SVG renderer changes; cached thumbnails without this stamp
+-- are re-rendered automatically (v1.2.0: real gradient thumbnails).
+local THUMB_RENDERER_STAMP = "tpsg-thumb-renderer:1.2.7"
 local CARD_BG = "#252525"
 
 local COLOR_OPTIONS = {
-    CURRENT_CLIP_OPTION, "Any",
+    SELECTED_CLIPS_OPTION, CURRENT_CLIP_OPTION, "Any",
     "Orange", "Apricot", "Yellow", "Lime", "Olive", "Green",
     "Teal", "Navy", "Blue", "Purple", "Violet", "Pink",
     "Tan", "Beige", "Brown", "Chocolate"
@@ -1433,6 +1438,37 @@ local function apply_style_to_selection(style, color_combo, track_combo, status)
     local params = style.textplus_params or {}
     local timeline = get_current_timeline(); if not timeline then status.Text="No current timeline"; return end
     local selected_color = tostring(color_combo.CurrentText or "")
+    if selected_color == SELECTED_CLIPS_OPTION then
+        -- Clips selected on the timeline (Edit / Cut page).  Only video-track
+        -- items are considered; the Video Track filter still applies.
+        local sel = safe_call(function() return timeline:GetSelectedClips() end)
+        if type(sel) ~= "table" then
+            status.Text = "Selected clips unavailable in this Resolve version"
+            return
+        end
+        local track_only = selected_track_index(track_combo)
+        local changed_count, textplus_count, considered = 0, 0, 0
+        for _, item in pairs(sel) do
+            local tinfo = safe_call(function() return item:GetTrackTypeAndIndex() end)
+            local ttype = type(tinfo) == "table" and tostring(tinfo[1] or "") or "video"
+            local tidx = type(tinfo) == "table" and tonumber(tinfo[2]) or nil
+            if ttype == "video" and (not track_only or track_only == tidx) then
+                considered = considered + 1
+                local changed, found = apply_params_to_item(item, params)
+                if found then textplus_count = textplus_count + 1 end
+                if changed then changed_count = changed_count + 1 end
+            end
+        end
+        if considered == 0 then
+            status.Text = "No clips selected on the timeline"
+        elseif textplus_count == 0 then
+            status.Text = string.format("No Text+ in %d selected clip(s)", considered)
+        else
+            status.Text = string.format("Applied to %d of %d selected Text+ clip(s)", changed_count, textplus_count)
+        end
+        log_line(string.format("apply: selected clips considered=%d textplus=%d changed=%d", considered, textplus_count, changed_count))
+        return
+    end
     if selected_color == CURRENT_CLIP_OPTION then
         local item = safe_call(function() return timeline:GetCurrentVideoItem() end)
         if not item then status.Text="No clip at playhead"; return end
@@ -1517,10 +1553,8 @@ local function is_shadow_element(e)
     -- tiny non-zero offsets internally.
     if (tonumber(e.outside_only) or 0) > 0.5 then return false end
 
-    -- Prefer semantic names when Resolve provides them.
-    if name:find("outline", 1, true) or name:find("border", 1, true) then return false end
-    if name:find("shadow", 1, true) or name:find("drop", 1, true) then return true end
-
+    -- v1.2.0: element names are user-editable labels (e.g. a white glow
+    -- named "Black Shadow"), so they are NOT used for classification.
     -- An actual shadow needs displacement.  Do NOT use softness alone here:
     -- outline elements can legally carry softness controls too.
     local ox = math.abs(tonumber(e.offset_x) or 0)
@@ -1532,7 +1566,7 @@ local function svg_text_element(x, y, text, family, size, fill, opacity, stroke,
     local attrs = string.format('x="%.2f" y="%.2f" text-anchor="middle" dominant-baseline="middle" font-family="%s" font-size="%d" font-weight="%s" fill="%s" fill-opacity="%.3f"',
         x, y, xml_escape(family), size, xml_escape(weight), fill, opacity)
     if stroke and stroke_width and stroke_width > 0 then
-        attrs = attrs .. string.format(' stroke="%s" stroke-width="%.2f" stroke-linejoin="round" stroke-linecap="round" paint-order="stroke fill"', stroke, stroke_width)
+        attrs = attrs .. string.format(' stroke="%s" stroke-opacity="%.3f" stroke-width="%.2f" stroke-linejoin="round" stroke-linecap="round" paint-order="stroke fill"', stroke, opacity, stroke_width)
     end
     return '<text ' .. attrs .. '>' .. xml_escape(text) .. '</text>'
 end
@@ -1547,13 +1581,15 @@ local function shading_thickness_to_visible_px(thickness, font_px)
     -- Text+ Thickness behaves much closer to an OUTWARD ring thickness.
     -- This returns the desired visible outward width; the SVG stroke-width
     -- itself is doubled later because SVG strokes are centered on glyph edges.
-    local px = t * font_px * 1.15
-    return math.max(0.75, math.min(font_px * 0.42, px))
+    -- v1.2.4: calibrated against Resolve's viewer (slot 8 capture):
+    -- an OutsideOnly ring is about 0.95 * Thickness * em wide.
+    local px = t * font_px * 0.95
+    return math.max(0.5, math.min(font_px * 0.42, px))
 end
 
 local function visible_px_to_svg_stroke(px, font_px)
     if not px or px <= 0 then return 0 end
-    return math.max(1.5, math.min(font_px * 0.90, px * 2.0))
+    return math.max(1.0, math.min(font_px * 0.90, px * 2.0))
 end
 
 local function empty_thumb_path()
@@ -1566,7 +1602,7 @@ local function ensure_empty_thumb_svg()
     local f = io.open(path, "wb")
     if not f then return nil end
     f:write(string.format('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">\n', THUMB_W, THUMB_H, THUMB_W, THUMB_H))
-    f:write('<rect width="100%" height="100%" rx="4" fill="#383838"/>\n')
+    f:write(string.format('<rect x="0" y="0" width="%d" height="%d" rx="4" fill="#383838"/>\n', THUMB_W, THUMB_H))
     f:write(string.format('<text x="%d" y="%d" text-anchor="middle" dominant-baseline="middle" font-family="Arial" font-size="14" fill="#888888">(empty)</text>\n', THUMB_W/2, THUMB_H/2 + 1))
     f:write('</svg>\n')
     f:close()
@@ -1574,51 +1610,33 @@ local function ensure_empty_thumb_svg()
 end
 
 
-local function svg_gradient_def(id, gradient, element)
-    if type(gradient)~="table" or type(gradient.colors)~="table" or #gradient.colors<2 then return nil end
-    local maxp=tonumber(gradient.colors[#gradient.colors].position) or 1
-    if maxp<=0 then maxp=1 end
 
-    -- test9: keep a single user-space gradient for the whole preview, but map
-    -- its 0..1 ramp to the *text bounds* rather than the full thumbnail width.
-    -- test8 already stopped Qt from restarting the gradient per glyph, but its
-    -- x1/x2 spanned almost the whole 190 px card.  Because the preview text is
-    -- much narrower, only the middle part of the ramp appeared on the glyphs,
-    -- making the captured gradient look unlike Resolve.
-    --
-    -- Approximate the mixed Latin/Japanese preview width from the same font
-    -- size used below.  Japanese glyphs are roughly 1 em; Latin capitals,
-    -- lowercase and digits are narrower.  The result is clamped to the card.
-    local psize = tonumber((element and element._preview_font_px) or nil)
-    if not psize then psize = 32 end
-    local preview_units = 4.98 -- "Aaあア123": 0.62+0.62+1+1+3*0.58
-    local text_w = math.max(psize * 3.8, math.min(THUMB_W - 16, psize * preview_units))
-    local cx = THUMB_W * 0.5
-    local x1 = cx - text_w * 0.5
-    local y1 = THUMB_H * 0.50
-    local x2 = cx + text_w * 0.5
-    local y2 = THUMB_H * 0.50
-
-    local a={string.format('<linearGradient id="%s" gradientUnits="userSpaceOnUse" x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f">',id,x1,y1,x2,y2)}
-    for _,s in ipairs(gradient.colors) do
-        local pos=(tonumber(s.position) or 0)/maxp*100
-        if pos<0 then pos=0 elseif pos>100 then pos=100 end
-        a[#a+1]=string.format('<stop offset="%.3f%%" stop-color="%s" stop-opacity="%.3f"/>',pos,rgb_hex(s.r or 0,s.g or 0,s.b or 0),clamp01(s.a or 1))
-    end
-    a[#a+1]='</linearGradient>'
-    return table.concat(a,'')
-end
-
--- test10: Resolve's ShadingMappingLevel value 4 is Character in the
--- tested Text+ configuration.  For Character mapping the same gradient ramp is
--- restarted for every glyph.  A single SVG <text> gradient cannot reproduce
--- that reliably in Qt's SVG renderer, so render the fixed preview one glyph at
--- a time and give every glyph its own user-space gradient.
+-- Shading Mapping Level 4 = Character: the ramp restarts on every glyph, so the
+-- preview text is laid out glyph by glyph.
+-- v1.2.5: positions and INK widths measured from Text+ in Resolve's viewer
+-- (slot 9 capture, character spacing 1).  `c` is the ink centre measured
+-- from the left ink edge of "A", `w` the ink width, both in em.  Text+
+-- Character-level mapping spans each glyph's ink, not its advance cell.
 local PREVIEW_GLYPHS = {
-    {text="A", units=0.66}, {text="a", units=0.58},
-    {text="あ", units=1.00}, {text="ア", units=1.00},
-    {text="1", units=0.58}, {text="2", units=0.58}, {text="3", units=0.58},
+    {text="A", c=0.327, w=0.653}, {text="a", c=0.957, w=0.477},
+    {text="あ", c=1.777, w=0.810}, {text="ア", c=2.802, w=0.849},
+    {text="1", c=3.589, w=0.372}, {text="2", c=4.301, w=0.503}, {text="3", c=4.958, w=0.496},
 }
+-- v1.2.7: per-font tables measured the same way (character spacing 1).
+-- Keys are lower-case font family names.  Unknown fonts use PREVIEW_GLYPHS.
+local PREVIEW_GLYPHS_BY_FONT = {
+    ["lightnovelpopv2"] = PREVIEW_GLYPHS,
+    ["zen kaku gothic new"] = {
+        {text="A", c=0.313, w=0.627}, {text="a", c=0.901, w=0.457},
+        {text="あ", c=1.649, w=0.790}, {text="ア", c=2.658, w=0.810},
+        {text="1", c=3.275, w=0.294}, {text="2", c=3.755, w=0.392}, {text="3", c=4.202, w=0.411},
+    },
+}
+
+local function preview_glyph_table(font_name)
+    local key = tostring(font_name or ""):lower():gsub("^%s+",""):gsub("%s+$","")
+    return PREVIEW_GLYPHS_BY_FONT[key] or PREVIEW_GLYPHS
+end
 
 local function shading_mapping_level(e)
     if type(e)~="table" or type(e.extra_inputs)~="table" then return nil end
@@ -1626,209 +1644,304 @@ local function shading_mapping_level(e)
     return tonumber(e.extra_inputs["ShadingMappingLevel"..i])
 end
 
-local function preview_glyph_layout(font_px)
-    local total_units=0
-    for _,g in ipairs(PREVIEW_GLYPHS) do total_units=total_units+(g.units or 1) end
-    local natural=font_px*total_units
+local function preview_glyph_layout(font_px, font_name, spacing)
+    local glyphs=preview_glyph_table(font_name)
+    -- Character Spacing scales the distance between glyph centres.
+    local sp=tonumber(spacing) or 1
+    if sp<0.3 then sp=0.3 elseif sp>3 then sp=3 end
+    local first=glyphs[1]
+    local function cpos(g) return first.c+(g.c-first.c)*sp end
+    local last=glyphs[#glyphs]
+    local total_em=cpos(last)+last.w*0.5
+    local natural=font_px*total_em
     local scale=1
     if natural>THUMB_W-16 then scale=(THUMB_W-16)/natural end
-    local widths={}
-    local total=0
-    for n,g in ipairs(PREVIEW_GLYPHS) do
-        widths[n]=font_px*(g.units or 1)*scale
-        total=total+widths[n]
-    end
-    local x=THUMB_W*0.5-total*0.5
+    local em=font_px*scale
+    local left=THUMB_W*0.5-total_em*em*0.5
     local out={}
-    for n,g in ipairs(PREVIEW_GLYPHS) do
-        local w=widths[n]
-        out[n]={text=g.text, x1=x, x2=x+w, cx=x+w*0.5}
-        x=x+w
+    for n,g in ipairs(glyphs) do
+        local cx=left+cpos(g)*em
+        local hw=g.w*em*0.5
+        out[n]={text=g.text, x1=cx-hw, x2=cx+hw, cx=cx}
     end
     return out
 end
 
-local function svg_gradient_def_for_bounds(id, gradient, x1, x2)
-    if type(gradient)~="table" or type(gradient.colors)~="table" or #gradient.colors<2 then return nil end
-    local maxp=tonumber(gradient.colors[#gradient.colors].position) or 1
-    if maxp<=0 then maxp=1 end
-    local y=THUMB_H*0.5
-    local a={string.format('<linearGradient id="%s" gradientUnits="userSpaceOnUse" x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f">',id,x1,y,x2,y)}
-    for _,st in ipairs(gradient.colors) do
-        local pos=(tonumber(st.position) or 0)/maxp*100
-        if pos<0 then pos=0 elseif pos>100 then pos=100 end
-        a[#a+1]=string.format('<stop offset="%.3f%%" stop-color="%s" stop-opacity="%.3f"/>',pos,rgb_hex(st.r or 0,st.g or 0,st.b or 0),clamp01(st.a or 1))
-    end
-    a[#a+1]='</linearGradient>'
-    return table.concat(a,'')
-end
-
-local function svg_character_gradient_text(e, cy, font, font_px, opacity, weight)
-    local layout=preview_glyph_layout(font_px)
-    local out={}
-    local base="g"..tostring(e.index or "").."c"
-    for n,g in ipairs(layout) do
-        out[#out+1]=svg_text_element(g.cx,cy,g.text,font,font_px,"url(#"..base..tostring(n)..")",opacity,nil,0,weight)
-    end
-    return table.concat(out,'')
-end
-
--- test12: Thumbnail-only fallback for Text+ gradients.
--- Resolve's native Gradient + Shading Mapping semantics are richer than Qt's
--- SVG gradient model, and direct SVG recreation produced misleading previews.
--- For the gallery thumbnail, sample the middle of the captured native gradient
--- and use that representative color. The actual Apply path remains native and
--- unchanged, so saved styles still reproduce the real Resolve gradient.
-local function gradient_representative_rgba(gradient)
-    if type(gradient)~="table" or type(gradient.colors)~="table" or #gradient.colors==0 then return nil end
-    local stops={}
-    for _,s in ipairs(gradient.colors) do
-        local p=tonumber(s.position)
-        local r=tonumber(s.r); local g=tonumber(s.g); local b=tonumber(s.b); local a=tonumber(s.a) or 1
-        if p~=nil and r~=nil and g~=nil and b~=nil then
-            stops[#stops+1]={position=p,r=r,g=g,b=b,a=a}
-        end
-    end
-    if #stops==0 then return nil end
-    table.sort(stops,function(a,b) return a.position<b.position end)
-    if #stops==1 then return stops[1].r,stops[1].g,stops[1].b,stops[1].a end
-    local lo=stops[1].position
-    local hi=stops[#stops].position
-    local target=lo+(hi-lo)*0.5
-    if target<=lo then local q=stops[1]; return q.r,q.g,q.b,q.a end
-    if target>=hi then local q=stops[#stops]; return q.r,q.g,q.b,q.a end
-    for i=1,#stops-1 do
-        local a=stops[i]; local b=stops[i+1]
-        if target>=a.position and target<=b.position then
-            local span=b.position-a.position
-            local t=(span>0) and ((target-a.position)/span) or 0
-            return
-                a.r+(b.r-a.r)*t,
-                a.g+(b.g-a.g)*t,
-                a.b+(b.b-a.b)*t,
-                a.a+(b.a-a.a)*t
-        end
-    end
-    local q=stops[#stops]
-    return q.r,q.g,q.b,q.a
-end
-
-local function thumbnail_element_color(e, fallback_r, fallback_g, fallback_b)
-    if type(e)=="table" and e.gradient then
-        local r,g,b,a=gradient_representative_rgba(e.gradient)
-        if r~=nil then return rgb_hex(r,g,b), clamp01(a or 1) end
-    end
-    return rgb_hex((e and e.red) or fallback_r or 0, (e and e.green) or fallback_g or 0, (e and e.blue) or fallback_b or 0), 1
-end
 
 
--- test15: Thumbnail-only direction handling: Mapping Angle 0 is vertical,
--- while -90 rotates the gradient to horizontal. Mapping Level Character applies
--- the ramp independently to each glyph. Keep this logic thumbnail-only; the
--- native SaveSettings/LoadSettings Apply path is unchanged.
+-- Mapping Angle -90 = horizontal (left -> right), 0 = vertical (see
+-- GRAD_THUMB_DIR_*_SIGN below).
 local function shading_mapping_angle(e)
     if type(e)~="table" or type(e.extra_inputs)~="table" then return 0 end
     local i=tostring(e.index or "")
     return tonumber(e.extra_inputs["ShadingMappingAngle"..i]) or 0
 end
 
-local function gradient_sample_rgba(gradient, t)
-    if type(gradient)~="table" or type(gradient.colors)~="table" or #gradient.colors==0 then return nil end
-    local stops={}
-    local maxp=tonumber(gradient.colors[#gradient.colors].position) or 1
-    if maxp<=0 then maxp=1 end
-    for _,st in ipairs(gradient.colors) do
-        local p=(tonumber(st.position) or 0)/maxp
-        local r=tonumber(st.r); local g=tonumber(st.g); local b=tonumber(st.b); local a=tonumber(st.a) or 1
-        if r~=nil and g~=nil and b~=nil then stops[#stops+1]={p=p,r=r,g=g,b=b,a=a} end
-    end
-    if #stops==0 then return nil end
-    table.sort(stops,function(a,b) return a.p<b.p end)
-    t=math.max(0,math.min(1,tonumber(t) or 0.5))
-    if t<=stops[1].p then local q=stops[1]; return q.r,q.g,q.b,q.a end
-    if t>=stops[#stops].p then local q=stops[#stops]; return q.r,q.g,q.b,q.a end
-    for i=1,#stops-1 do
-        local a,b=stops[i],stops[i+1]
-        if t>=a.p and t<=b.p then
-            local span=b.p-a.p
-            local u=(span>0) and ((t-a.p)/span) or 0
-            return a.r+(b.r-a.r)*u, a.g+(b.g-a.g)*u, a.b+(b.b-a.b)*u, a.a+(b.a-a.a)*u
-        end
-    end
-    local q=stops[#stops]; return q.r,q.g,q.b,q.a
+
+-- ---------------------------------------------------------------------------
+-- v1.2.0: real gradient thumbnails
+-- ---------------------------------------------------------------------------
+-- Findings from testing Qt's SVG renderer (the one UIManager icons use):
+--   * dominant-baseline is ignored, so <text y> is always the BASELINE.
+--   * gradientUnits="objectBoundingBox" on <text> restarts the ramp at every
+--     script run (Latin / kana / digits), which produced the misleading
+--     previews of test9-test15.
+--   * gradientUnits="userSpaceOnUse" on <text> fill and stroke is reliable.
+-- So whenever a style contains a gradient, every text layer is drawn one glyph
+-- at a time at positions computed by preview_glyph_layout().  The glyph
+-- positions are then known exactly, and a userSpaceOnUse gradient can be
+-- mapped onto the Text / Line / Word box or onto each Character box just like
+-- Text+'s Shading Mapping Level.  The Apply path is untouched.
+
+-- Mapping angle convention (Fusion: angle measured counter-clockwise).
+-- Angle -90 runs left -> right, so angle 0 runs bottom -> top.  If a Resolve
+-- build ever shows the opposite, flip these two signs.
+local GRAD_THUMB_DIR_X_SIGN = -1   -- dx = sign * sin(angle)
+local GRAD_THUMB_DIR_Y_SIGN = -1   -- dy = sign * cos(angle)  (SVG y is down)
+
+-- Glyph box of the preview text relative to the baseline (fractions of em).
+local GLYPH_TOP_EM, GLYPH_BOTTOM_EM = 0.84, 0.08
+
+local function gradient_is_valid(g)
+    return type(g)=="table" and type(g.colors)=="table" and #g.colors>=2
 end
 
--- test15 thumbnail policy: Resolve's native Text+ mapping is preserved exactly
--- for Apply, but Qt SVG cannot reproduce it faithfully.  Use only the central
--- portion of the captured ramp (35%..65%) so the thumbnail communicates that
--- the style is a gradient without exaggerating endpoint colors.
-local function svg_gradient_def_for_box(id, gradient, x, y, w, h, angle_deg)
-    if type(gradient)~="table" or type(gradient.colors)~="table" or #gradient.colors<2 then return nil end
-    local rad=(tonumber(angle_deg) or 0)*math.pi/180
-    local dx=-math.sin(rad)
-    local dy= math.cos(rad)
-    local half=0.5*(math.abs(dx)*w + math.abs(dy)*h)
+local function element_has_gradient(e)
+    return type(e)=="table" and gradient_is_valid(e.gradient)
+end
+
+local function sorted_gradient_stops(gradient)
+    local stops={}
+    for _,st in ipairs(gradient.colors) do
+        local p=tonumber(st.position)
+        if p~=nil then
+            stops[#stops+1]={p=math.max(0,math.min(1,p)), r=tonumber(st.r) or 0, g=tonumber(st.g) or 0,
+                             b=tonumber(st.b) or 0, a=tonumber(st.a) or 1}
+        end
+    end
+    table.sort(stops,function(a,b) return a.p<b.p end)
+    return stops
+end
+
+local function shading_mapping_size(e)
+    if type(e)~="table" or type(e.extra_inputs)~="table" then return 1 end
+    local v=tonumber(e.extra_inputs["ShadingMappingSize"..tostring(e.index or "")]) or 1
+    if v<=0.01 then v=0.01 end
+    return v
+end
+
+-- One <linearGradient> mapped onto the box (x,y,w,h) using the element's
+-- Mapping Angle and Mapping Size.  All captured stops are used unmodified.
+local function element_extra(e, key)
+    if type(e)~="table" or type(e.extra_inputs)~="table" then return nil end
+    return tonumber(e.extra_inputs[key..tostring(e.index or "")])
+end
+
+local function svg_gradient_for_box(id, e, x, y, w, h, space_div)
+    local sd=tonumber(space_div) or 1
+    if sd<=0 then sd=1 end
+    local stops=sorted_gradient_stops(e.gradient)
+    if #stops<2 then return nil end
+    local rad=shading_mapping_angle(e)*math.pi/180
+    local dx=GRAD_THUMB_DIR_X_SIGN*math.sin(rad)
+    local dy=GRAD_THUMB_DIR_Y_SIGN*math.cos(rad)
+    -- Mapping Aspect stretches the horizontal axis of the mapping (verified:
+    -- Aspect 2 doubles the length of a horizontal ramp).
+    local aspect=element_extra(e,"ShadingMappingAspect") or 1
+    if aspect<=0.01 then aspect=0.01 end
+    local half=0.5*(math.abs(dx)*w*aspect+math.abs(dy)*h)*shading_mapping_size(e)
     if half<0.5 then half=0.5 end
     local cx=x+w*0.5; local cy=y+h*0.5
-    local x1=cx-dx*half; local y1=cy-dy*half
-    local x2=cx+dx*half; local y2=cy+dy*half
-    local a={string.format('<linearGradient id="%s" gradientUnits="userSpaceOnUse" x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f">',id,x1,y1,x2,y2)}
-    local samples={{0,0.35},{50,0.50},{100,0.65}}
-    for _,sp in ipairs(samples) do
-        local r,g,b,alpha=gradient_sample_rgba(gradient,sp[2])
-        if r~=nil then
-            a[#a+1]=string.format('<stop offset="%.3f%%" stop-color="%s" stop-opacity="%.3f"/>',sp[1],rgb_hex(r,g,b),clamp01(alpha or 1))
+    local a={string.format('<linearGradient id="%s" gradientUnits="userSpaceOnUse" x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f">',
+        id, (cx-dx*half)/sd, (cy-dy*half)/sd, (cx+dx*half)/sd, (cy+dy*half)/sd)}
+    for _,s in ipairs(stops) do
+        -- Fusion colours are PREMULTIPLIED: RGB is not scaled by alpha when
+        -- composited, so e.g. (1,0,0,A=0) is an additive red that still shows
+        -- as bright red, not a transparent one.  Convert to the straight
+        -- colour + opacity that SVG expects:  opacity = max(A, R, G, B),
+        -- colour = RGB / opacity.
+        local r=math.max(0,s.r); local g=math.max(0,s.g); local b=math.max(0,s.b)
+        local op=clamp01(math.max(s.a, r, g, b))
+        local cr,cg,cb=r,g,b
+        if op>0.0001 then cr,cg,cb=r/op,g/op,b/op end
+        a[#a+1]=string.format('<stop offset="%.3f%%" stop-color="%s" stop-opacity="%.3f"/>',
+            s.p*100, rgb_hex(clamp01(cr),clamp01(cg),clamp01(cb)), op)
+    end
+    a[#a+1]='</linearGradient>'
+    return table.concat(a,'')
+end
+
+-- Build a paint function for one shading element.
+--   ctx: {defs=table, layout=glyph layout, cy=baseline, font_px=..., seq=counter}
+--   ox, oy: layer offset (shadows); pad: extra extent of the layer (outlines)
+-- Returns function(glyph_index_or_nil) -> SVG paint string.
+-- v1.2.7: Fusion colours are premultiplied for solid colours too (verified:
+-- a fill of R=1 G=0 B=0 A=0 renders as bright red).  Straight colour for SVG:
+-- opacity = max(A, R, G, B), colour = RGB / opacity.
+local function premult_to_straight(r, g, b, a)
+    r=math.max(0,tonumber(r) or 0); g=math.max(0,tonumber(g) or 0); b=math.max(0,tonumber(b) or 0)
+    a=tonumber(a); if a==nil then a=1 end
+    local op=clamp01(math.max(a, r, g, b))
+    if op>0.0001 then r,g,b=r/op,g/op,b/op end
+    return rgb_hex(clamp01(r),clamp01(g),clamp01(b)), op
+end
+
+-- Effective layer opacity of an element (Opacity x premultiplied alpha).
+local function element_opacity(e, fallback_alpha)
+    if type(e)~="table" then return clamp01(tonumber(fallback_alpha) or 1) end
+    local a=tonumber(e.alpha)
+    if a==nil then a=tonumber(fallback_alpha) or 1 end
+    local op=a
+    if not element_has_gradient(e) then
+        local _, o=premult_to_straight(e.red, e.green, e.blue, a)
+        op=o
+    end
+    return clamp01(op*(tonumber(e.opacity) or 1))
+end
+
+-- Verified in Resolve: Offset moves an element by Offset x 2 x font size
+-- (positive Y = up).  Applies to every element, not just shadows.
+local function element_offset_px(e, font_px)
+    if type(e)~="table" then return 0, 0 end
+    return (tonumber(e.offset_x) or 0)*font_px*2, -(tonumber(e.offset_y) or 0)*font_px*2
+end
+
+local function make_element_paint(ctx, e, ox, oy, pad, fallback_hex, for_text)
+    if not element_has_gradient(e) then
+        local hex=fallback_hex or (premult_to_straight(e.red or 0, e.green or 0, e.blue or 0, tonumber(e.alpha) or 1))
+        return function() return hex end
+    end
+    ox=ox or 0; oy=oy or 0; pad=pad or 0
+    -- Text layers live in a scaled coordinate system (see emit_text_layer),
+    -- so their gradients must be expressed in that system too.
+    local sd=(for_text and ctx.text_scale) or 1
+    ctx.seq=ctx.seq+1
+    local base="tpsgG"..tostring(ctx.seq).."_"
+    local top=ctx.cy-ctx.font_px*GLYPH_TOP_EM+oy-pad
+    local h=ctx.font_px*(GLYPH_TOP_EM+GLYPH_BOTTOM_EM)+pad*2
+    local lvl=shading_mapping_level(e)
+    local layout=ctx.layout
+    if lvl==4 then
+        -- Character: the ramp restarts on every glyph.
+        local made={}
+        return function(n)
+            n=n or 1
+            local id=base..tostring(n)
+            if not made[n] then
+                local g=layout[n] or layout[1]
+                local def=svg_gradient_for_box(id,e,g.x1+ox-pad,top,math.max(1,(g.x2-g.x1)+pad*2),h,sd)
+                if def then ctx.defs[#ctx.defs+1]=def end
+                made[n]=true
+            end
+            return "url(#"..id..")"
         end
     end
-    a[#a+1]='</linearGradient>'
-    return table.concat(a,'')
-end
-
-local function svg_character_gradient_fill_parts(e, cy, font, font_px, opacity, weight)
-    local layout=preview_glyph_layout(font_px)
-    local defs, texts={},{}
-    local angle=shading_mapping_angle(e)
-    local top=cy-font_px*0.82
-    local h=font_px*1.04
-    local base="tpsg14g"..tostring(e.index or "").."_"
-    for n,g in ipairs(layout) do
-        local id=base..tostring(n)
-        local def=svg_gradient_def_for_box(id,e.gradient,g.x1,top,math.max(1,g.x2-g.x1),h,angle)
-        if def then defs[#defs+1]=def end
-        texts[#texts+1]=svg_text_element(g.cx,cy,g.text,font,font_px,"url(#"..id..")",opacity,nil,0,weight)
+    local x, w
+    if lvl==0 then
+        -- Frame: the ramp spans the whole frame; the card stands in for it.
+        x, w = 0, THUMB_W
+        top, h = 0, THUMB_H
+    else
+        -- Text / Line / Word: the preview is one word on one line.
+        x=layout[1].x1+ox-pad
+        w=math.max(1,(layout[#layout].x2-layout[1].x1)+pad*2)
     end
-    return table.concat(defs,''), table.concat(texts,'')
+    local id=base.."box"
+    local def=svg_gradient_for_box(id,e,x,top,w,h,sd)
+    if def then ctx.defs[#ctx.defs+1]=def end
+    return function() return "url(#"..id..")" end
 end
 
-local function svg_line_gradient_fill_parts(e, cy, font, font_px, opacity, weight)
-    local layout=preview_glyph_layout(font_px)
-    local x1=layout[1].x1; local x2=layout[#layout].x2
-    local top=cy-font_px*0.82; local h=font_px*1.04
-    local id="tpsg14line"..tostring(e.index or "")
-    local def=svg_gradient_def_for_box(id,e.gradient,x1,top,math.max(1,x2-x1),h,shading_mapping_angle(e))
-    local txt=svg_text_element(THUMB_W/2,cy,PREVIEW_TEXT,font,font_px,"url(#"..id..")",opacity,nil,0,weight)
-    return def or "", txt
-end
-
--- test16 thumbnail policy: keep the glyph fill visually stable using the
--- representative midpoint color, and show the captured native gradient as a
--- small horizontal swatch at the bottom of the thumbnail. This avoids implying
--- that the SVG preview reproduces Resolve's native mapping semantics while still
--- making gradient styles easy to identify in the gallery.
-local function svg_gradient_bar_def(id, gradient, x1, x2)
-    if type(gradient)~="table" or type(gradient.colors)~="table" or #gradient.colors<2 then return nil end
-    local maxp=tonumber(gradient.colors[#gradient.colors].position) or 1
-    if maxp<=0 then maxp=1 end
-    local y=THUMB_H-5
-    local a={string.format('<linearGradient id="%s" gradientUnits="userSpaceOnUse" x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f">',id,x1,y,x2,y)}
-    for _,st in ipairs(gradient.colors) do
-        local pos=(tonumber(st.position) or 0)/maxp*100
-        if pos<0 then pos=0 elseif pos>100 then pos=100 end
-        a[#a+1]=string.format('<stop offset="%.3f%%" stop-color="%s" stop-opacity="%.3f"/>',pos,rgb_hex(st.r or 0,st.g or 0,st.b or 0),clamp01(st.a or 1))
+-- Emit one text layer either as a single <text> or glyph by glyph.
+local function emit_text_layer(parts, ctx, paint_fn, dx, dy, opacity, stroke_width, stroke_only)
+    dx=dx or 0; dy=dy or 0
+    local sw=tonumber(stroke_width) or 0
+    if stroke_only and sw>0 then
+        -- Outline without its glyph interior (shifted OutsideOnly rings,
+        -- whose interior is not hidden by the main fill).  Qt5 ignores
+        -- fill="none" on <text> and applies fill-opacity to the stroke too,
+        -- so draw the ring filled, then punch the interior with the card
+        -- background colour.
+        emit_text_layer(parts, ctx, paint_fn, dx, dy, opacity, sw, false)
+        emit_text_layer(parts, ctx, function() return CARD_BG end, dx, dy, 1, 0, false)
+        return
     end
-    a[#a+1]='</linearGradient>'
-    return table.concat(a,'')
+    if ctx.per_glyph and ctx.text_scale then
+        -- Qt5's SVG renderer (used by Resolve's UIManager) draws <text> by
+        -- forcing a 100 px font and scaling the painter by size/100.  That
+        -- scale is also applied to a userSpaceOnUse gradient, squeezing it
+        -- toward the left edge.  Drawing the text at font-size 100 under an
+        -- explicit transform="scale(k)" makes Qt5's internal scale 1, and
+        -- gives identical, spec-correct results in Qt5 and Qt6.
+        local k=ctx.text_scale
+        for n,g in ipairs(ctx.layout) do
+            local paint=paint_fn(n)
+            local t=svg_text_element((g.cx+dx)/k, (ctx.cy+dy)/k, g.text, ctx.font, 100, paint, opacity,
+                sw>0 and paint or nil, sw/k, ctx.weight)
+            parts[#parts+1]=t:gsub("^<text ", string.format('<text transform="scale(%.5f)" ', k), 1)
+        end
+    elseif ctx.per_glyph then
+        for n,g in ipairs(ctx.layout) do
+            local paint=paint_fn(n)
+            parts[#parts+1]=svg_text_element(g.cx+dx, ctx.cy+dy, g.text, ctx.font, ctx.font_px, paint, opacity,
+                sw>0 and paint or nil, sw, ctx.weight)
+        end
+    elseif ctx.text_scale then
+        -- Same Qt5 workaround as above: without it Qt5 shrinks the stroke
+        -- width of <text> by font_size/100, making outlines far too thin.
+        local k=ctx.text_scale
+        local paint=paint_fn(nil)
+        local t=svg_text_element((THUMB_W/2+dx)/k, (ctx.cy+dy)/k, PREVIEW_TEXT, ctx.font, 100, paint, opacity,
+            sw>0 and paint or nil, sw/k, ctx.weight)
+        parts[#parts+1]=t:gsub("^<text ", string.format('<text transform="scale(%.5f)" ', k), 1)
+    else
+        local paint=paint_fn(nil)
+        parts[#parts+1]=svg_text_element(THUMB_W/2+dx, ctx.cy+dy, PREVIEW_TEXT, ctx.font, ctx.font_px, paint, opacity,
+            sw>0 and paint or nil, sw, ctx.weight)
+    end
 end
+
+-- Qt's SVG Tiny renderer has no blur filter.  Softness X/Y is approximated by
+-- stacking widening, faint strokes (widest first) so the layer fades out like
+-- Text+'s soft outline / glow.  Returns the blur radius in preview pixels.
+local function element_blur_px(e, font_px)
+    local sx=math.abs(tonumber(e.softness_x) or 0)
+    local sy=math.abs(tonumber(e.softness_y) or 0)
+    local s=math.max(sx,sy)
+    if s<=0.001 then return 0 end
+    return math.min(font_px*0.30, font_px*0.028*s)
+end
+
+local function emit_soft_text_layer(parts, ctx, paint_fn, dx, dy, opacity, core_sw, blur_px, stroke_only)
+    if not blur_px or blur_px<=0.25 then
+        emit_text_layer(parts, ctx, paint_fn, dx, dy, opacity, core_sw, stroke_only)
+        return
+    end
+    local n=10
+    local inner=math.max(1.0,(tonumber(core_sw) or 0)*0.5)
+    local outer=(tonumber(core_sw) or 0)*0.8+blur_px*2
+    local layer_op=clamp01(opacity*0.16)
+    for k=n,1,-1 do
+        local sw=inner+(outer-inner)*(k-1)/(n-1)
+        emit_text_layer(parts, ctx, paint_fn, dx, dy, layer_op, sw, stroke_only)
+    end
+end
+
+-- Map the Text+ Style name to an SVG font-weight so Qt picks the right face.
+local function style_to_svg_weight(style_name)
+    local s=tostring(style_name or ""):lower():gsub("[%s%-_]","")
+    local map={
+        {"extrablack",950},{"ultrablack",950},{"black",900},{"heavy",900},
+        {"extrabold",800},{"ultrabold",800},{"semibold",600},{"demibold",600},
+        {"bold",700},{"medium",500},{"extralight",200},{"ultralight",200},
+        {"thin",100},{"hairline",100},{"light",300},
+    }
+    for _,m in ipairs(map) do
+        if s:find(m[1],1,true) then return tostring(m[2]) end
+    end
+    return "400"
+end
+
 
 local function border_level(e)
     if type(e)~="table" or type(e.extra_inputs)~="table" then return nil end
@@ -1840,7 +1953,7 @@ local function render_thumbnail_svg(style, path)
     local p = style.textplus_params or {}
     local font = tostring(p.Font or "Arial")
     local font_style = tostring(p.Style or "Regular")
-    local weight = font_style:lower():find("bold",1,true) and "700" or "400"
+    local weight = style_to_svg_weight(font_style)
     local size_norm = tonumber(p.Size) or 0.08
     local font_px = math.max(27, math.min(64, math.floor(size_norm * 380 + 0.5)))
     local cx = THUMB_W / 2
@@ -1851,13 +1964,13 @@ local function render_thumbnail_svg(style, path)
     local cy = THUMB_H / 2 + optical_y_offset
     local parts = {
         string.format('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">', THUMB_W, THUMB_H, THUMB_W, THUMB_H),
-        '<rect width="100%" height="100%" rx="4" fill="'..CARD_BG..'"/>'
+        string.format('<rect x="0" y="0" width="%d" height="%d" rx="4" fill="%s"/>', THUMB_W, THUMB_H, CARD_BG),
+        '<!-- '..THUMB_RENDERER_STAMP..' -->'
     }
     local elements = p.ShadingElements
     if type(elements) == "table" and #elements > 0 then
-        -- test12 intentionally does not emit SVG gradient definitions. Resolve's
-        -- native mapping is preserved for Apply; thumbnails use a representative
-        -- midpoint color so they remain compact and visually stable.
+        -- v1.2.0: gradient definitions are collected in ctx.defs (see below)
+        -- and inserted as one <defs> block right after the card background.
         local fill_el, borders, shadows, box_elements = nil, {}, {}, {}
 
         -- Resolve's Shading stack is not reliably classifiable from
@@ -1888,33 +2001,20 @@ local function render_thumbnail_svg(style, path)
             end
         end
 
-        -- Text+ commonly uses element 1 as fill, then element 2 as the inner
-        -- outline and element 3 as the next outer outline.  Each OutsideOnly
-        -- ring contributes additional width; it is not an absolute SVG stroke.
-        -- Keep that semantic order here and build cumulative outward widths.
-        table.sort(borders, function(a,b)
-            return (tonumber(a.index) or 999) < (tonumber(b.index) or 999)
-        end)
-
-        local cumulative_visible = 0
-        for border_pos, e in ipairs(borders) do
-            local add = shading_thickness_to_visible_px(e.thickness, font_px)
-            -- Even a very small enabled outline needs a visible contribution.
-            if add <= 0 then add = 0.75 end
-
-            -- Optical tuning against Resolve's viewer: the first/inner ring
-            -- tends to disappear under the next SVG stroke, while outer rings
-            -- look slightly too dominant.  Preserve the cumulative model but
-            -- redistribute the visible widths a little.
-            if border_pos == 1 then
-                add = add * 1.20
-            else
-                add = add * 0.85
-            end
-
-            cumulative_visible = cumulative_visible + add
-            e._preview_visible_outer_px = cumulative_visible
-            e._preview_svg_stroke_px = visible_px_to_svg_stroke(cumulative_visible, font_px)
+        -- v1.2.6: verified in Resolve's viewer (probe on a green 0.1165 ring
+        -- over a cyan 0.1795 ring): every outline's Thickness is measured
+        -- from the GLYPH EDGE, independently of other elements; elements are
+        -- then stacked by Priority Back (higher value = in front).  The old
+        -- cumulative (rings stacked outward by element number) model was
+        -- wrong.  OutsideOnly elements never cover the glyph interior.
+        for _, e in ipairs(borders) do
+            local vis = shading_thickness_to_visible_px(e.thickness, font_px)
+            if vis <= 0 then vis = 0.75 end
+            local outside = (tonumber(e.outside_only) or 0) > 0.5
+            e._preview_visible_outer_px = outside and vis or vis*0.5
+            -- OutsideOnly: ring of width vis outside the edge -> centred SVG
+            -- stroke of 2*vis.  Otherwise the outline is centred on the edge.
+            e._preview_svg_stroke_px = outside and visible_px_to_svg_stroke(vis, font_px) or math.max(1.0, vis)
         end
 
         -- Diagnostic trace: useful when a Resolve version exposes unusual
@@ -1931,93 +2031,155 @@ local function render_thumbnail_svg(style, path)
                 tonumber(e.red) or 0, tonumber(e.green) or 0, tonumber(e.blue) or 0))
         end
 
-        -- Approximate Text+ Border Fill / Border Outline in the thumbnail.
-        -- ElementShape: 2=Border Fill, 3=Border Outline in current Resolve builds.
-        -- Mapping controls are still captured/applied exactly; the thumbnail is
-        -- intentionally an approximation of the text bounding box.
+        -- v1.2.0: gradients are painted for real.  When any element carries a
+        -- gradient, every text layer is drawn glyph by glyph so the gradient
+        -- box matches the glyph positions exactly (see emit_text_layer).
+        local any_gradient=false
+        for _,e in ipairs(elements) do if element_has_gradient(e) then any_gradient=true; break end end
+        local ctx={defs={}, seq=0, layout=preview_glyph_layout(font_px, font, p.CharacterSpacing), cy=cy, font=font,
+                   font_px=font_px, weight=weight, per_glyph=any_gradient,
+                   text_scale=font_px/100}
+
+        -- Each layer: {pri=PriorityBack, order=tie-break, outside=bool,
+        --              is_fill=bool, draw=function()}
+        local layers = {}
+        local function add_layer(e, order, is_fill, draw)
+            layers[#layers+1] = {
+                pri = tonumber(e and e.priority_back) or (is_fill and 1e9 or 0),
+                order = order*100 + (tonumber(e and e.index) or 0),
+                outside = (not is_fill) and (tonumber(e and e.outside_only) or 0) > 0.5,
+                is_fill = is_fill, draw = draw,
+            }
+        end
+
+        -- Border Fill / Border Outline boxes (ElementShape 2 / 3).
         for _,e in ipairs(box_elements) do
             local shape=math.floor((tonumber(e.shape) or 0)+0.5)
             if shape==2 or shape==3 then
-                local color, grad_alpha=thumbnail_element_color(e,0,0,0)
-                local op=clamp01((tonumber(e.alpha) or 1)*(tonumber(e.opacity) or 1)*(grad_alpha or 1))
+                add_layer(e, 1, false, function()
+                local op=element_opacity(e)
                 local pad=math.max(4,shading_thickness_to_visible_px(e.thickness,font_px)*1.5)
-                local w=math.min(THUMB_W-12,font_px*4.9+pad*2)
-                local h=math.min(THUMB_H-6,font_px*1.20+pad)
-                local x=cx-w/2; local y=cy-font_px*0.80-h/2+font_px*0.35
+                -- v1.2.0: box built around the actual preview glyph bounds,
+                -- widened by Extend Horizontal / Vertical, corners from Round.
+                local ext_h=math.max(0,element_extra(e,"ExtendHorizontal") or 0)
+                local ext_v=math.max(0,element_extra(e,"ExtendVertical") or 0)
+                local pad_x=font_px*(0.18+ext_h*3.0)
+                local pad_y=font_px*(0.14+ext_v*5.0)
+                local gx1=ctx.layout[1].x1; local gx2=ctx.layout[#ctx.layout].x2
+                local gtop=cy-font_px*GLYPH_TOP_EM; local gbot=cy+font_px*GLYPH_BOTTOM_EM
+                local x=math.max(2,gx1-pad_x); local w=math.min(THUMB_W-2,gx2+pad_x)-x
+                local y=math.max(2,gtop-pad_y); local h=math.min(THUMB_H-2,gbot+pad_y)-y
+                local round=clamp01(element_extra(e,"Round") or 0)
+                local box_rx=round*math.min(w,h)*0.5
                 local lvl=border_level(e)
+                local odx, ody = element_offset_px(e, font_px)
+                local paint_fn=make_element_paint(ctx,e,odx,ody,pad*0.5)
+                local function rect(rx_,ry_,rw_,rh_,rr_,paint)
+                    rx_=rx_+odx; ry_=ry_+ody
+                    if shape==2 then
+                        return string.format('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" rx="%.2f" fill="%s" fill-opacity="%.3f"/>',rx_,ry_,rw_,rh_,rr_,paint,op)
+                    end
+                    local sw=math.max(1.5,visible_px_to_svg_stroke(shading_thickness_to_visible_px(e.thickness,font_px),font_px)/2)
+                    return string.format('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" rx="%.2f" fill="none" stroke="%s" stroke-opacity="%.3f" stroke-width="%.2f"/>',rx_,ry_,rw_,rh_,rr_,paint,op,sw)
+                end
                 if lvl==3 then
-                    -- v1.1.0: Text+ Border Fill / Border Outline at Character level
-                    -- is a border around each character cell, not a stroke around the
-                    -- glyph silhouette. Render one small rounded rectangle per glyph.
-                    local layout=preview_glyph_layout(font_px)
+                    -- Border Fill / Border Outline at Character level: one
+                    -- rounded cell per glyph.
                     local cell_top=cy-font_px*0.72-pad*0.45
                     local cell_h=math.min(THUMB_H-8,font_px*0.96+pad*0.9)
-                    local sw=math.max(1.25,visible_px_to_svg_stroke(shading_thickness_to_visible_px(e.thickness,font_px),font_px)/2)
-                    for _,g in ipairs(layout) do
-                        local gx=g.x1-pad*0.50
-                        local gw=(g.x2-g.x1)+pad
-                        local rx=math.min(5,math.max(1.5,pad*0.45))
-                        if shape==2 then
-                            table.insert(parts,string.format('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" rx="%.2f" fill="%s" fill-opacity="%.3f"/>',gx,cell_top,gw,cell_h,rx,color,op))
-                        else
-                            table.insert(parts,string.format('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" rx="%.2f" fill="none" stroke="%s" stroke-opacity="%.3f" stroke-width="%.2f"/>',gx,cell_top,gw,cell_h,rx,color,op,sw))
-                        end
+                    local rr=math.min(5,math.max(1.5,pad*0.45))
+                    for n,g in ipairs(ctx.layout) do
+                        table.insert(parts,rect(g.x1-pad*0.50,cell_top,(g.x2-g.x1)+pad,cell_h,rr,paint_fn(n)))
                     end
-                elseif shape==2 then
-                    table.insert(parts,string.format('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" rx="%.2f" fill="%s" fill-opacity="%.3f"/>',x,y,w,h,math.min(8,pad),color,op))
                 else
-                    local sw=math.max(1.5,visible_px_to_svg_stroke(shading_thickness_to_visible_px(e.thickness,font_px),font_px)/2)
-                    table.insert(parts,string.format('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" rx="%.2f" fill="none" stroke="%s" stroke-opacity="%.3f" stroke-width="%.2f"/>',x,y,w,h,math.min(8,pad),color,op,sw))
+                    table.insert(parts,rect(x,y,w,h,box_rx,paint_fn(nil)))
                 end
+                end)
             end
         end
 
         for _, e in ipairs(shadows) do
-            local color, grad_alpha = thumbnail_element_color(e,0,0,0)
-            local opacity = clamp01((tonumber(e.alpha) or 1) * (tonumber(e.opacity) or 1) * (grad_alpha or 1))
-            local dx = (tonumber(e.offset_x) or 0) * font_px
-            local dy = -(tonumber(e.offset_y) or 0) * font_px
-            local sw = visible_px_to_svg_stroke(shading_thickness_to_visible_px(e.thickness, font_px), font_px)
-            table.insert(parts, svg_text_element(cx+dx, cy+dy, PREVIEW_TEXT, font, font_px, color, opacity, sw>0 and color or nil, sw, weight))
+            add_layer(e, 2, false, function()
+                local opacity = element_opacity(e)
+                local dx, dy = element_offset_px(e, font_px)
+                local vis = shading_thickness_to_visible_px(e.thickness, font_px)
+                local sw = (vis > 0) and visible_px_to_svg_stroke(vis, font_px) or 0
+                local blur = element_blur_px(e, font_px)
+                local paint_fn = make_element_paint(ctx, e, dx, dy, sw*0.5+blur, nil, true)
+                emit_soft_text_layer(parts, ctx, paint_fn, dx, dy, opacity, sw, blur)
+            end)
         end
-        -- Draw OUTER rings first, then inner rings, then the actual fill.
-        -- Using cumulative stroke widths prevents equal-thickness Text+ rings
-        -- from covering each other in the SVG preview.
-        for n = #borders, 1, -1 do
-            local e = borders[n]
-            local color, grad_alpha = thumbnail_element_color(e,0,0,0)
-            local opacity = clamp01((tonumber(e.alpha) or 1) * (tonumber(e.opacity) or 1) * (grad_alpha or 1))
-            local sw = tonumber(e._preview_svg_stroke_px) or 0
-            table.insert(parts, svg_text_element(cx, cy, PREVIEW_TEXT, font, font_px, color, opacity, color, sw, weight))
-            log_line(string.format(
-                "thumbnail: cumulative border idx=%s visible_outer=%.2f svg_stroke=%.2f",
-                tostring(e.index or "?"), tonumber(e._preview_visible_outer_px) or 0, sw))
-        end
-        local f = fill_el or {}
-        if type(f.gradient)=="table" and type(f.gradient.colors)=="table" and #f.gradient.colors>=2 then
-            -- test16: do not paint the native gradient directly into the glyphs.
-            -- Use a representative midpoint color for the text itself, then add
-            -- a small swatch showing the captured endpoint/stops.
-            local fill, grad_alpha = thumbnail_element_color(f,p.Red1 or 1,p.Green1 or 1,p.Blue1 or 1)
-            local alpha = clamp01((tonumber(f.alpha) or tonumber(p.Alpha1) or 1) * (tonumber(f.opacity) or 1) * (grad_alpha or 1))
-            table.insert(parts, svg_text_element(cx, cy, PREVIEW_TEXT, font, font_px, fill, alpha, nil, 0, weight))
 
-            local bar_x=12
-            local bar_w=THUMB_W-24
-            local bar_y=THUMB_H-6
-            local bar_h=3
-            local gid="tpsg16bar"..tostring(f.index or "")
-            local gdef=svg_gradient_bar_def(gid,f.gradient,bar_x,bar_x+bar_w)
-            if gdef then
-                table.insert(parts, 2, '<defs>'..gdef..'</defs>')
-                table.insert(parts,string.format('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" rx="1.5" fill="url(#%s)" fill-opacity="%.3f"/>',bar_x,bar_y,bar_w,bar_h,gid,alpha))
+        for _, e in ipairs(borders) do
+            add_layer(e, 3, false, function()
+                local opacity = element_opacity(e)
+                local sw = tonumber(e._preview_svg_stroke_px) or 0
+                local blur = element_blur_px(e, font_px)
+                local dx, dy = element_offset_px(e, font_px)
+                local paint_fn = make_element_paint(ctx, e, dx, dy, (tonumber(e._preview_visible_outer_px) or 0)+blur, nil, true)
+                local shifted = math.abs(dx) > 0.25 or math.abs(dy) > 0.25
+                local outside = (tonumber(e.outside_only) or 0) > 0.5
+                emit_soft_text_layer(parts, ctx, paint_fn, dx, dy, opacity, sw, blur, outside and shifted)
+                log_line(string.format(
+                    "thumbnail: border idx=%s priority=%s visible_outer=%.2f svg_stroke=%.2f gradient=%s",
+                    tostring(e.index or "?"), tostring(e.priority_back or ""),
+                    tonumber(e._preview_visible_outer_px) or 0, sw, tostring(element_has_gradient(e))))
+            end)
+        end
+
+        local f = fill_el or {}
+        local fill_hex = premult_to_straight(f.red or p.Red1 or 1, f.green or p.Green1 or 1, f.blue or p.Blue1 or 1,
+                                             tonumber(f.alpha) or tonumber(p.Alpha1) or 1)
+        local alpha = fill_el and element_opacity(f) or
+            select(2, premult_to_straight(p.Red1 or 1, p.Green1 or 1, p.Blue1 or 1, tonumber(p.Alpha1) or 1))
+        local fdx, fdy = element_offset_px(fill_el, font_px)
+        local fill_paint = make_element_paint(ctx, f, fdx, fdy, 0, (not element_has_gradient(f)) and fill_hex or nil, true)
+        -- Verified: Softness X/Y on the fill element blurs the fill itself.
+        local fill_blur = fill_el and element_blur_px(f, font_px) or 0
+        add_layer(fill_el, 4, true, function()
+            if fill_blur > 0.25 then
+                emit_soft_text_layer(parts, ctx, fill_paint, fdx, fdy, alpha, 0, fill_blur)
+            else
+                emit_text_layer(parts, ctx, fill_paint, fdx, fdy, alpha, 0)
             end
-        else
-            local fill, grad_alpha = thumbnail_element_color(f,p.Red1 or 1,p.Green1 or 1,p.Blue1 or 1)
-            local alpha = clamp01((tonumber(f.alpha) or tonumber(p.Alpha1) or 1) * (tonumber(f.opacity) or 1) * (grad_alpha or 1))
-            table.insert(parts, svg_text_element(cx, cy, PREVIEW_TEXT, font, font_px, fill, alpha, nil, 0, weight))
+        end)
+        if element_has_gradient(f) then
+            log_line(string.format("thumbnail: gradient fill idx=%s level=%s angle=%s size=%s stops=%d",
+                tostring(f.index or "?"), tostring(shading_mapping_level(f)), tostring(shading_mapping_angle(f)),
+                tostring(shading_mapping_size(f)), #f.gradient.colors))
+        end
+
+        -- Back to front by Priority Back; ties keep box < shadow < outline < fill.
+        table.sort(layers, function(a,b)
+            if a.pri ~= b.pri then return a.pri < b.pri end
+            return a.order < b.order
+        end)
+        local fill_pos = nil
+        for i, L in ipairs(layers) do
+            L.draw()
+            if L.is_fill then fill_pos = i end
+        end
+        -- An OutsideOnly element placed in front of the fill must not hide the
+        -- glyph (SVG strokes are centred on the outline, Text+ rings are not):
+        -- redraw the fill, and anything non-OutsideOnly that was in front of
+        -- it, on top again.
+        if fill_pos then
+            local covered = false
+            for i = fill_pos+1, #layers do if layers[i].outside then covered = true; break end end
+            if covered then
+                layers[fill_pos].draw()
+                for i = fill_pos+1, #layers do
+                    if not layers[i].outside then layers[i].draw() end
+                end
+            end
+        end
+
+        if #ctx.defs > 0 then
+            table.insert(parts, 2, '<defs>'..table.concat(ctx.defs,'')..'</defs>')
         end
     else
+        local lctx = {layout=preview_glyph_layout(font_px, font, p.CharacterSpacing), cy=cy, font=font, font_px=font_px,
+                      weight=weight, per_glyph=false, text_scale=font_px/100}
         local fill = rgb_hex(p.Red1 or 1, p.Green1 or 1, p.Blue1 or 1)
         local outline = tonumber(p.Outline) and tonumber(p.Outline) ~= 0
         local stroke = rgb_hex(p.Red2 or 0, p.Green2 or 0, p.Blue2 or 0)
@@ -2026,9 +2188,12 @@ local function render_thumbnail_svg(style, path)
             local dist = (tonumber(p.ShdwDistance) or 0.03) * THUMB_H
             local angle = math.rad(tonumber(p.ShdwAngle) or 315)
             local dx, dy = math.cos(angle)*dist, -math.sin(angle)*dist
-            table.insert(parts, svg_text_element(cx+dx,cy+dy,PREVIEW_TEXT,font,font_px,"#000000",clamp01(p.ShdwOpacity or 0.4),nil,0,weight))
+            emit_text_layer(parts, lctx, function() return "#000000" end, dx, dy, clamp01(p.ShdwOpacity or 0.4), 0)
         end
-        table.insert(parts, svg_text_element(cx,cy,PREVIEW_TEXT,font,font_px,fill,clamp01(p.Alpha1 or 1),sw>0 and stroke or nil,sw,weight))
+        -- v1.2.6: outline and fill as separate layers through the Qt5-safe
+        -- transform path (Qt5 ignores paint-order and shrinks <text> strokes).
+        if sw > 0 then emit_text_layer(parts, lctx, function() return stroke end, 0, 0, clamp01(p.Alpha1 or 1), sw) end
+        emit_text_layer(parts, lctx, function() return fill end, 0, 0, clamp01(p.Alpha1 or 1), 0)
     end
     table.insert(parts, "</svg>")
     local f = io.open(path, "wb")
@@ -2101,44 +2266,63 @@ local function run_gallery()
     local fu = get_fusion(); if not fu then error("Fusion handle unavailable") end
     local ui = fu.UIManager
     local disp = bmd.UIDispatcher(ui)
-    local geometry = {100,100,640,790}
+    -- v1.3.1: narrow side-panel layout (was 640 px wide).
+    local geometry = {100,100,430,870}
     local current_page = 0
 
     -- Build the window only once so Prev/Next can update the existing rows
     -- without hiding the gallery or unnecessarily reloading thumbnail icons.
     local rows = {}
-    rows[#rows+1] = ui:Label{ID="title", Text="Text+ Style Gallery (Lua Universal 10x10)  v"..VERSION, Weight=0}
+    rows[#rows+1] = ui:Label{ID="title", Text="Text+ Style Gallery  v"..VERSION, Weight=0}
     rows[#rows+1] = ui:HGroup{Weight=0, Spacing=6,
-        ui:Label{Text="Clip Color Filter:",Weight=0}, ui:ComboBox{ID="clipColor",Weight=0,MinimumSize={145,0}},
-        ui:Label{Text="",Weight=0,MinimumSize={8,0},MaximumSize={8,16777215}},
-        ui:Label{Text="Video Track:",Weight=0}, ui:ComboBox{ID="trackSelect",Weight=0,MinimumSize={70,0}}
+        ui:Label{Text="Apply To:",Weight=0}, ui:ComboBox{ID="clipColor",Weight=1,MinimumSize={120,0}},
+        ui:Label{Text="Track:",Weight=0}, ui:ComboBox{ID="trackSelect",Weight=0,MinimumSize={64,0},MaximumSize={72,16777215}}
     }
-    rows[#rows+1] = ui:Label{Text="Click thumbnail to Apply. Capture reads style from Text+ at playhead. StyledText is preserved.",Weight=0}
+    rows[#rows+1] = ui:Label{Text="Thumbnail: apply to the Apply To clips (text is kept)\nCapture: read the Text+ at the playhead",Weight=0}
+    -- v1.3.2: the style file name gets a full-width row so it is readable.
     rows[#rows+1] = ui:HGroup{Weight=0,Spacing=6,
-        ui:Button{ID="exportBtn",Text="Export",Weight=0,MinimumSize={72,0}},
-        ui:Button{ID="importBtn",Text="Import",Weight=0,MinimumSize={72,0}},
-        ui:LineEdit{ID="fileName",Text=FIXED_STYLES_NAME,Weight=1,MinimumSize={105,0},MaximumSize={210,16777215}},
-        ui:Button{ID="browseBtn",Text="Browse...",Weight=0,MinimumSize={78,0}}
+        ui:Label{Text="File:",Weight=0},
+        ui:LineEdit{ID="fileName",Text=FIXED_STYLES_NAME,Weight=1,MinimumSize={120,0}},
+        ui:Button{ID="browseBtn",Text="...",Weight=0,MinimumSize={30,0},MaximumSize={34,16777215}}
     }
     rows[#rows+1] = ui:HGroup{Weight=0,Spacing=6,
-        ui:Button{ID="prevPageBtn",Text="< Prev",Weight=0,MinimumSize={72,0}},
-        ui:Button{ID="nextPageBtn",Text="Next >",Weight=0,MinimumSize={72,0}},
-        ui:Label{ID="pageLabel",Text="Page 1 / "..PAGE_COUNT,Weight=0,MinimumSize={90,0},Alignment={AlignHCenter=true}},
+        ui:Button{ID="exportBtn",Text="Export",Weight=0,MinimumSize={58,0},MaximumSize={68,16777215}},
+        ui:Button{ID="importBtn",Text="Import",Weight=0,MinimumSize={58,0},MaximumSize={68,16777215}},
+        ui:Label{Text="",Weight=1}
+    }
+    rows[#rows+1] = ui:HGroup{Weight=0,Spacing=6,
+        ui:Button{ID="prevPageBtn",Text="< Prev",Weight=0,MinimumSize={58,0},MaximumSize={68,16777215}},
+        ui:Label{ID="pageLabel",Text="1 / "..PAGE_COUNT,Weight=0,MinimumSize={56,0},MaximumSize={56,16777215},Alignment={AlignHCenter=true,AlignVCenter=true}},
+        ui:Button{ID="nextPageBtn",Text="Next >",Weight=0,MinimumSize={58,0},MaximumSize={68,16777215}},
         ui:Label{Text="",Weight=1}
     }
     for ri=1,PAGE_SIZE do
-        rows[#rows+1] = ui:HGroup{Weight=0,Spacing=6,
-            ui:Label{ID="seq_"..ri,Text=tostring(ri),Weight=0,MinimumSize={20,0}},
+        -- v1.3.1: Capture / Delete stacked vertically beside the thumbnail
+        -- to keep the window narrow.
+        rows[#rows+1] = ui:HGroup{Weight=0,Spacing=4,
+            ui:Label{ID="seq_"..ri,Text=tostring(ri),Weight=0,MinimumSize={16,0},MaximumSize={18,16777215}},
             ui:Button{ID="thumb_"..ri,Text="(empty)",Weight=0,MinimumSize={THUMB_W,THUMB_H},MaximumSize={THUMB_W,THUMB_H}},
-            ui:LineEdit{ID="name_"..ri,Text="",Weight=1,MinimumSize={90,0},MaximumSize={140,16777215}},
-            ui:Button{ID="capture_"..ri,Text="Capture",Weight=0,MinimumSize={70,0}},
-            ui:Button{ID="delete_"..ri,Text="Delete",Weight=0,MinimumSize={70,0}}
+            ui:LineEdit{ID="name_"..ri,Text="",Weight=1,MinimumSize={56,0},MaximumSize={92,16777215}},
+            ui:VGroup{Weight=0,Spacing=2,
+                ui:Button{ID="capture_"..ri,Text="Capture",Weight=0,MinimumSize={76,24},MaximumSize={84,26}},
+                ui:Button{ID="delete_"..ri,Text="Delete",Weight=0,MinimumSize={76,24},MaximumSize={84,26}}
+            }
         }
     end
-    rows[#rows+1] = ui:Label{ID="status",Text="Ready",Weight=0}
-    rows[#rows+1] = ui:HGroup{Weight=0,Spacing=0,ui:Label{Text="",Weight=1},ui:Button{ID="closeBtn",Text="Close",Weight=0,MinimumSize={140,30},MaximumSize={140,34}},ui:Label{Text="",Weight=1}}
+    -- Any spare height goes here, so Close always sits at the bottom edge.
+    rows[#rows+1] = ui:Label{Text="",Weight=1}
+    rows[#rows+1] = ui:Label{ID="status",Text="Ready",Weight=0,WordWrap=true}
+    rows[#rows+1] = ui:HGroup{Weight=0,Spacing=0,ui:Label{Text="",Weight=1},ui:Button{ID="closeBtn",Text="Close",Weight=0,MinimumSize={110,28},MaximumSize={110,30}},ui:Label{Text="",Weight=1}}
+    -- The native frame shows a few pixels less than the layout height, so keep
+    -- a small bottom pad that is hidden by that difference.
+    rows[#rows+1] = ui:Label{Text="",Weight=0,MinimumSize={0,10},MaximumSize={16777215,10}}
 
-    local win = disp:AddWindow({ID="TextPlusStyleGalleryLua",WindowTitle="Text+ Style Gallery (Lua 10x10)",Geometry=geometry}, ui:VGroup{ID="root",Spacing=3,Margin=8,unpack(rows)})
+
+    local win = disp:AddWindow({ID="TPSGallerySide",WindowTitle="Text+ Style Gallery",Geometry=geometry}, ui:VGroup{ID="root",Spacing=3,Margin=8,unpack(rows)})
+    -- UIManager remembers the last size of a window ID, so set the intended
+    -- (narrow) size explicitly after creating it.
+    local rs_ok, rs_err = pcall(function() win:Resize({geometry[3], geometry[4]}) end)
+    log_line("ui: window resize ok="..tostring(rs_ok).." "..tostring(rs_err or ""))
     local items=win:GetItems(); local status=items.status; local cc=items.clipColor; local tc=items.trackSelect
     for _,c in ipairs(COLOR_OPTIONS) do cc:AddItem(c) end; cc.CurrentIndex=0
     tc:AddItem("All")
@@ -2154,7 +2338,16 @@ local function run_gallery()
             return set_thumb(ui, item, style)
         end
         local path = thumb_path(style.style_id)
+        local cached_current = false
         if (not force_render) and file_exists(path) then
+            local fh = io.open(path, "rb")
+            if fh then
+                local head = fh:read(4096) or ""
+                fh:close()
+                cached_current = head:find(THUMB_RENDERER_STAMP, 1, true) ~= nil
+            end
+        end
+        if cached_current then
             local ok = pcall(function()
                 item.Icon = ui:Icon{File=path}
                 item.IconSize = {THUMB_W-8, THUMB_H-8}
@@ -2170,7 +2363,7 @@ local function run_gallery()
         current_page = math.max(0, math.min(PAGE_COUNT-1, tonumber(new_page) or current_page))
         local styles = load_styles(STYLES_FILE)
         updating_page = true
-        items.pageLabel.Text = string.format("Page %d / %d", current_page+1, PAGE_COUNT)
+        items.pageLabel.Text = string.format("%d / %d", current_page+1, PAGE_COUNT)
         for ri=1,PAGE_SIZE do
             local index=current_page*PAGE_SIZE+ri
             local s=styles[index]
@@ -2182,7 +2375,7 @@ local function run_gallery()
         status.Text = string.format("Page %d / %d", current_page+1, PAGE_COUNT)
     end
 
-    win.On.TextPlusStyleGalleryLua.Close=function() disp:ExitLoop() end
+    win.On.TPSGallerySide.Close=function() disp:ExitLoop() end
     win.On.closeBtn.Clicked=function() disp:ExitLoop() end
     win.On.prevPageBtn.Clicked=function() update_page(current_page-1, false) end
     win.On.nextPageBtn.Clicked=function() update_page(current_page+1, false) end
@@ -2252,6 +2445,12 @@ local function run_gallery()
 
     update_page(0, false)
     win:Show()
+    -- Resize again once shown: a size set before Show() is not always
+    -- applied to the native window frame.
+    local rs2_ok, rs2_err = pcall(function() win:Resize({geometry[3], geometry[4]}) end)
+    local g = safe_call(function() return win:GetGeometry() end)
+    log_line("ui: resize after show ok="..tostring(rs2_ok).." "..tostring(rs2_err or "").." geometry="..
+        (type(g)=="table" and (tostring(g[1])..","..tostring(g[2])..","..tostring(g[3])..","..tostring(g[4])) or tostring(g)))
     disp:RunLoop()
     win:Hide()
 end
